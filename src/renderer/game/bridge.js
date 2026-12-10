@@ -3,14 +3,15 @@
 
 import { log } from '../log.js';
 import { on as onHook, state as hookState, libs, markWrapper } from '../hooks.js';
-import { adopt } from '../names.js';
+import { adopt, key } from '../names.js';
 import { Game } from './locate.js';
-import { takeMapTags } from './mapTags.js';
+import { takeMapTags, finishLinePoints } from './mapTags.js';
 import { computeLayout, hookCharacterEvents, characterTree, bodiesOf } from './character.js';
 import { Puppet, makeContactFilter } from './puppets.js';
 
 const listeners = {};
 const UNARMED_ALPHA = 0.7;
+const PICK_TIMEOUT_MS = 180000; // a player choosing a character in the game's menu
 const ARM_AFTER_STEPS = 15; // half a second apart at 30 Hz
 function emit(evt, ...a) { for (const f of listeners[evt] || []) { try { f(...a); } catch (e) { log.error('bridge listener', evt, e); } } }
 
@@ -138,20 +139,32 @@ export const bridge = {
     return levels[0] || null;
   },
 
-  /** Leaves whatever the player is doing and loads `levelId`; resolves once the session starts. */
-  loadLevel(levelId, { characterIndex = 1, timeoutMs = 45000 } = {}) {
+  /**
+   * Leaves whatever the player is doing and loads `levelId`; resolves once the session starts.
+   * pick: on levels that let players choose, show the game's own character menu (characterIndex
+   * is what it starts on) instead of going straight in.
+   */
+  loadLevel(levelId, { characterIndex = 1, pick = false, timeoutMs = 45000 } = {}) {
     const app = Game.app;
     if (!app) return Promise.reject(new Error('Game is still starting'));
     if (app.editor) return Promise.reject(new Error('Close the level editor to join the race'));
     if (this.pendingLoad) this.pendingLoad.reject(new Error('superseded'));
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { if (this.pendingLoad === p) { this.pendingLoad = null; reject(new Error('Timed out loading the level')); } }, timeoutMs);
+      let timer = null;
       const p = {
         levelId: Number(levelId),
         characterIndex,
+        pick,
+        picking: false,
+        /** (Re)starts the time limit: `ms` from now. */
+        wait: (ms) => {
+          clearTimeout(timer);
+          timer = setTimeout(() => { if (this.pendingLoad === p) { this.pendingLoad = null; reject(new Error('Timed out loading the level')); } }, ms);
+        },
         resolve: (s) => { clearTimeout(timer); resolve(s); },
         reject: (e) => { clearTimeout(timer); reject(e); },
       };
+      p.wait(timeoutMs);
       this.pendingLoad = p;
       try {
         leaveSessionController(app);
@@ -180,6 +193,48 @@ export const bridge = {
   },
 
   setFrozen(v) { this.frozen = !!v; },
+
+  /** In the game's character menu, on the way into a race. */
+  get picking() { return !!(this.pendingLoad && this.pendingLoad.picking && !this.session); },
+
+  /**
+   * Start and finish of the level being played, in physics units: { start: {x, y}, finishes: [{x, y}] },
+   * or null if the level has no finish we can find. Finish lines are the map's #mp finish, the
+   * level's Finish Line items, or the end of a built-in level.
+   */
+  track() {
+    const s = this.session;
+    const L = s && s.level;
+    if (!L) return null;
+    if (L.__hwmpTrack !== undefined) return L.__hwmpTrack;
+    const start = L.__hwmpStart;
+    if (!start) return null; // not placed yet
+    const scale = L.m_physScale || s.m_physScale || 30;
+    const m = (p) => ({ x: p.x / scale, y: p.y / scale });
+    let finishes = [];
+    try {
+      const tags = L.__hwmpTags;
+      if (tags && tags.finishes.length) finishes = tags.finishes.map(m);
+      if (!finishes.length) finishes = finishLinePoints(L.shapeGuide).map(m);
+      if (!finishes.length) {
+        const end = L[key('endBlock')];
+        const box = end && end[key('aabb')];
+        if (box && box.lowerBound && box.upperBound) finishes = [{ x: (box.lowerBound.x + box.upperBound.x) / 2, y: (box.lowerBound.y + box.upperBound.y) / 2 }];
+      }
+    } catch (e) { log.warn('finding the finish', e); }
+    L.__hwmpTrack = finishes.length ? { start: m(start), finishes } : null;
+    return L.__hwmpTrack;
+  },
+
+  /** Where a racer is now, in physics units: our own (id null) or another racer's. */
+  racerPosition(id) {
+    const s = this.session;
+    if (!s) return null;
+    const ch = id == null ? s.character : this.puppets.get(id)?.character;
+    const body = ch && !ch.dead && ch.cameraFocus;
+    if (!body) return null;
+    try { const c = body.GetWorldCenter(); return { x: c.x, y: c.y }; } catch { return null; }
+  },
 
   localCharacterInfo() {
     const S = Game.Settings;
@@ -640,12 +695,21 @@ function installGameHooks() {
       return orig.apply(this, a);
     });
   }
-  // Race mode: skip the character menu (character comes from our lobby) ...
+  // Race mode: skip the character menu (character comes from our lobby, unless players pick) ...
   wrap(CtlP, 'begin', (orig) => function (...a) {
     const p = bridge.pendingLoad;
     if (p && !this.replayDataObject && this.levelDataObject && Number(this.levelDataObject.id) === p.levelId) {
       const S = Game.Settings;
-      if (!this.levelDataObject.forceChar) { S.hideVehicle = false; S.characterIndex = p.characterIndex; }
+      if (!this.levelDataObject.forceChar) {
+        S.hideVehicle = false; S.characterIndex = p.characterIndex;
+        // Players choose: the game's own character menu, which loads the level once they pick.
+        if (p.pick) {
+          p.picking = true;
+          p.wait(PICK_TIMEOUT_MS);
+          emit('picking');
+          return orig.apply(this, a);
+        }
+      }
       this.incrementPlays = true;
       return this.loadSession();
     }

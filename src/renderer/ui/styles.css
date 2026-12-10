@@ -119,6 +119,22 @@ select option { background: #1a1f29; }
 .standings .st { display: grid; grid-template-columns: 22px 1fr auto; gap: 6px; padding: 2px 0; }
 .standings .pos { color: var(--muted); }
 .standings .me { color: var(--pink); }
+/* Race progress bar (ui/progressBar.js) */
+.progressbar { position: absolute; left: 50%; bottom: 58px; transform: translateX(-50%); width: min(620px, 60vw); height: 36px; }
+.progressbar .pb-line { position: absolute; left: 0; right: 0; top: 50%; height: 4px; margin-top: -2px; background: rgba(255,255,255,.6); border-radius: 2px; box-shadow: 0 1px 3px rgba(0,0,0,.55); }
+.progressbar .pb-start { position: absolute; left: -2px; top: 50%; width: 4px; height: 14px; margin-top: -7px; background: rgba(255,255,255,.85); border-radius: 2px; }
+.progressbar .pb-flag { position: absolute; right: -8px; top: 50%; width: 14px; height: 18px; margin-top: -20px; border: 1px solid rgba(0,0,0,.5); background: repeating-conic-gradient(#fff 0 25%, #111 0 50%) 0 0 / 7px 6px; }
+.progressbar .pb-flag::after { content: ''; position: absolute; left: -2px; top: 0; width: 2px; height: 30px; background: #ddd; }
+.progressbar .pb-lane { position: absolute; inset: 0; }
+.pb-racer { position: absolute; top: 50%; width: 28px; height: 28px; margin: -16px 0 0 -16px; border-radius: 50%; border: 2px solid #fff; background: #2a2f3a; overflow: hidden; box-shadow: 0 2px 6px rgba(0,0,0,.55); transition: left .1s linear, top .15s ease; }
+.pb-racer img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.pb-racer .pb-dot { display: flex; width: 100%; height: 100%; align-items: center; justify-content: center; font-weight: bold; font-size: 13px; color: #fff; text-shadow: 0 1px 1px rgba(0,0,0,.5); }
+.pb-racer.me { border-color: var(--pink); width: 32px; height: 32px; margin: -18px 0 0 -18px; }
+.pb-racer.done { border-color: var(--green); }
+.pb-racer.out { opacity: .45; filter: grayscale(1); }
+.pb-racer.up { top: calc(50% - 17px); }
+.pickbanner { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); background: rgba(10,12,18,.72); border-radius: 10px; padding: 7px 14px; font-size: 14px; white-space: nowrap; }
+
 .hint { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); font-size: 12px; color: rgba(255,255,255,.75); text-shadow: 0 1px 2px #000; }
 .tag { position: absolute; transform: translate(-50%, -100%); padding: 2px 8px 1px; border-radius: 6px; background: rgba(10,12,18,.7); font-size: 12px; white-space: nowrap; }
 .tag.edge { background: rgba(63,143,214,.85); }
@@ -129,6 +145,7 @@ select option { background: #1a1f29; }
 .results .r.first .p { color: #ffd34d; }
 
 .toasts { position: absolute; left: 50%; bottom: 60px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 6px; align-items: center; }
+.toasts.above-bar { bottom: 100px; }
 .toast { background: rgba(10,12,18,.88); border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px; font-size: 13px; animation: fade 4s forwards; }
 .toast.error { border-color: rgba(255,120,120,.6); }
 @keyframes fade { 0%, 85% { opacity: 1; } 100% { opacity: 0; } }

@@ -120,6 +120,13 @@ function specialContainer(root) {
   return kids ? kids.find((c) => c && c.name === 'special') || null : null;
 }
 
+/** The level's own Finish Line items, in level pixels (from its editor tree, like the tags). */
+export function finishLinePoints(root) {
+  const special = specialContainer(root);
+  if (!special || !special.children) return [];
+  return special.children.filter((c) => c && c._type === 'FinishLineRef').map((c) => ({ x: Number(c.x) || 0, y: Number(c.y) || 0 }));
+}
+
 const TAG = /^\s*#mp\b(.*)$/is;
 
 /* global __DEV__ */

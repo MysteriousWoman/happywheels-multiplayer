@@ -21,6 +21,7 @@ import { hostToolMethods } from './hostTools.js';
 const MAX_RACERS = 16;
 const COUNTDOWN_S = 3.5;
 const READY_TIMEOUT_MS = 30000;
+const PICK_WAIT_MS = 60000;  // the host waits this long for a player choosing a character
 const BOT_WAIT_MS = 6000;    // once the players are ready, AI racers get this long before GO anyway
 const AUTO_START_MS = 5000;  // auto-start: this long after everyone is ready
 const VOTE_AFTER_MS = 4000;  // vote after the race: this long after the results
@@ -227,6 +228,7 @@ export class Multiplayer {
     b.on('exitedToMenu', () => this.onLocalExit());
     b.on('puppetHit', (id, hit) => this.onPuppetHit(id, hit));
     b.on('progress', (info) => this.onLocalProgress(info));
+    b.on('picking', () => this.onLocalPicking());
     b.on('died', () => this.onLocalDied());
     b.on('checkpoint', (info) => this.onLocalCheckpoint(info));
     b.on('lap', (info) => { if (this.race && b.raceMode) this.toast(`Lap ${info.lap} of ${info.laps}`); });
@@ -396,7 +398,7 @@ export class Multiplayer {
         id: r.id, level: r.level, participants: r.participants, goAt: r.goAt, finishes: r.finishes, dnf: [...r.dnf], deadline: r.deadline,
         collisions: r.collisions, forceCharacter: r.forceCharacter, skipVotes: [...r.skipVotes], rules: r.rules, progress: r.progress, deaths: r.deaths, cupIndex: r.cupIndex,
       } : null,
-      players: [...this.players.values()].map((p) => ({ id: p.id, ready: p.ready, status: p.status, character: p.character, ...(p.bot ? { bot: p.bot.difficulty, name: p.name, runBy: p.runBy || '', prep: p.prep || '' } : {}) })),
+      players: [...this.players.values()].map((p) => ({ id: p.id, ready: p.ready, status: p.status, character: p.character, ...(p.picking ? { picking: true } : {}), ...(p.bot ? { bot: p.bot.difficulty, name: p.name, runBy: p.runBy || '', prep: p.prep || '' } : {}) })),
     };
   }
 
@@ -585,11 +587,14 @@ export class Multiplayer {
     this.onCtrl(this.self.id, msg);
   }
 
-  scheduleReadyTimeout() {
+  scheduleReadyTimeout(ms = READY_TIMEOUT_MS) {
     clearTimeout(this.readyTimer);
     const race = this.race && this.race.id;
-    this.readyTimer = setTimeout(() => { if (this.isHost && this.race && this.race.id === race && this.phase === 'loading') this.hostGo(); }, READY_TIMEOUT_MS);
+    this.readyTimer = setTimeout(() => { if (this.isHost && this.race && this.race.id === race && this.phase === 'loading') this.hostGo(); }, ms);
   }
+
+  /** Players choose their character at the start of each race, unless the level or lobby sets one. */
+  picksCharacter(race) { return !race.forceCharacter && !(race.level && race.level.forceChar); }
 
   hostGo() {
     if (!this.isHost || !this.race || this.phase !== 'loading') return;
@@ -832,7 +837,7 @@ export class Multiplayer {
     this.applyRaceLook(r.rules);
     b.setFrozen(true); // released at GO, or right away on spawn if GO has passed
     log.info(late ? 'joining the race in progress' : 'rejoining the race');
-    b.loadLevel(r.level.id, { characterIndex: r.forceCharacter || this.prefs.character }).catch((e) => {
+    b.loadLevel(r.level.id, { characterIndex: r.forceCharacter || this.prefs.character, pick: this.picksCharacter(r) }).catch((e) => {
       if (e.message === 'superseded' || this.race !== r) return;
       this.toast(`Could not load the level: ${e.message}`, 'error');
       this.sendAll({ t: 'dnf', race: r.id });
@@ -935,7 +940,7 @@ export class Multiplayer {
     this.playedLevels.add(msg.level.id);
     const ai = msg.participants.filter(isBotId).length;
     log.info(`race ${msg.race}: ${msg.level.name || 'level'} (#${msg.level.id}), ${msg.participants.length - ai} player(s)${ai ? ` + ${ai} AI` : ''}, ${rules.mode === 'survival' ? 'survival, ' : ''}collisions ${rules.collisions ? 'on' : 'off'}${rules.fromMap ? ', map rules' : ''}`);
-    for (const p of this.players.values()) { p.status = msg.participants.includes(p.id) ? 'loading' : 'spectating'; p.finishMs = null; p.ready = false; }
+    for (const p of this.players.values()) { p.status = msg.participants.includes(p.id) ? 'loading' : 'spectating'; p.finishMs = null; p.ready = false; p.picking = false; }
     const me = this.players.get(this.self.id);
     this.bridge.resetMapProgress(this.humanSlot(msg.participants), { restart: rules.restart });
     this.mapNoticeShown = false;
@@ -947,7 +952,7 @@ export class Multiplayer {
     this.applyRaceLook(rules);
     b.setFrozen(true);
     const character = msg.forceCharacter || this.prefs.character;
-    b.loadLevel(msg.level.id, { characterIndex: character }).catch((e) => {
+    b.loadLevel(msg.level.id, { characterIndex: character, pick: this.picksCharacter(this.race) }).catch((e) => {
       if (!this.race || this.race.id !== msg.race || e.message === 'superseded') return;
       this.toast(`Could not load the level: ${e.message}`, 'error');
       if (me) me.status = 'dnf';
@@ -977,6 +982,15 @@ export class Multiplayer {
     };
     tick();
     this.changed();
+  }
+
+  /** The game's character menu opened on our way into the race: everyone waits for our pick. */
+  onLocalPicking() {
+    const r = this.race;
+    if (!r || !this.self || !this.bridge.raceMode || !r.participants.includes(this.self.id)) return;
+    const msg = { t: 'picking', race: r.id };
+    this.sendAll(msg);
+    this.onCtrl(this.self.id, msg);
   }
 
   onLocalSessionStart(session, serial) {
@@ -1103,6 +1117,7 @@ export class Multiplayer {
     if (!r || !hr || hr.id !== r.id || !r.participants.includes(this.self.id)) return;
     const id = this.self.id;
     const has = (o) => !!(o && typeof o === 'object' && o[id] != null);
+    if (me.picking && mine.status === 'loading' && !mine.picking && this.bridge.picking && this.resendDue('picking')) this.sendHost({ t: 'picking', race: r.id });
     if (r.finishes[id] != null && !has(hr.finishes) && this.resendDue('finish')) this.sendHost({ t: 'finish', race: r.id, ms: r.finishes[id] });
     if (r.deaths[id] != null && !has(hr.deaths) && this.resendDue('died')) this.sendHost({ t: 'died', race: r.id, ms: r.deaths[id] });
     const driving = this.bridge.raceMode && !(this.solo && this.solo.active);
@@ -1353,7 +1368,17 @@ export class Multiplayer {
           if (m.rejoin && this.isHost && !this.players.get(from)?.bot) this.bots.resendTo(from);
         }
         if (player.status === 'loading' || player.status === 'spectating') player.status = this.phase === 'racing' ? 'racing' : 'ready';
+        player.picking = false;
         if (this.isHost) { this.checkRaceProgress(); this.broadcastLobby(); }
+        this.changed();
+        return;
+      }
+      case 'picking': {
+        // A player is choosing a character: the host holds the countdown for them (up to PICK_WAIT_MS).
+        if (!race || m.race !== race.id || !player || player.bot || player.status !== 'loading') return;
+        const first = !player.picking;
+        player.picking = true;
+        if (this.isHost && this.phase === 'loading' && first) { this.scheduleReadyTimeout(PICK_WAIT_MS); this.broadcastLobby(); }
         this.changed();
         return;
       }
@@ -1550,6 +1575,7 @@ export class Multiplayer {
         if (sp.id !== this.self.id) {
           if (V.bool(sp.ready)) p.ready = sp.ready;
           if (V.int(sp.character, 1, 11)) p.character = sp.character;
+          p.picking = sp.picking === true;
         }
         if (V.str(sp.status, 16)) p.status = sp.status;
       }

@@ -13,6 +13,7 @@ import { cupWinnerText } from '../net/cup.js';
 import { notesSince, CHANGELOG } from './changelog.js';
 import { soloCard, rulesCard, mapCard, cupCard, voteCard, boardCard, hostActions, lockToggle, detailsExtras, settingsView, statsView, mapHelpView, whatsNewModal, GUIDE_URL } from './extras.js';
 import { raceExtras, deadlineHint, soloHud, testPanel, drawMarkers } from './hud.js';
+import { createProgressBar } from './progressBar.js';
 
 export function createOverlay(mp, bridge, tx, { solo = null } = {}) {
   const host = h('div', { id: 'hwmp-overlay' });
@@ -30,6 +31,7 @@ export function createOverlay(mp, bridge, tx, { solo = null } = {}) {
   addEventListener('resize', applyScale);
   applyScale();
   const hud = h('div', { class: 'hudroot' });
+  const barLayer = h('div', { class: 'hudroot' }); // the progress bar keeps its elements between frames
   const tags = h('div');
   const markers = h('div');
   const modalLayer = h('div');
@@ -40,7 +42,7 @@ export function createOverlay(mp, bridge, tx, { solo = null } = {}) {
   const updateBox = h('div');
   const tipLayer = h('div');
   const pill = h('button', { class: 'pill', title: 'Multiplayer (F2)', onClick: () => toggle() });
-  scaled.append(hud, resultsLayer, raceMenuLayer, panelLayer, toasts, updateBox, tipLayer, pill, modalLayer);
+  scaled.append(hud, barLayer, resultsLayer, raceMenuLayer, panelLayer, toasts, updateBox, tipLayer, pill, modalLayer);
   root.append(markers, tags, scaled);
   (document.body || document.documentElement).append(host);
 
@@ -233,22 +235,29 @@ export function createOverlay(mp, bridge, tx, { solo = null } = {}) {
     render();
   }
 
+  /** A player's Steam profile picture as an image URL, or null (until it loads, or without Steam). */
+  function avatarUrl(id) {
+    const cached = avatars.get(id);
+    if (typeof cached === 'string') return cached;
+    if (!avatars.has(id)) {
+      avatars.set(id, null);
+      tx.avatar(id).then((a) => {
+        if (!a) return;
+        const c = document.createElement('canvas');
+        c.width = a.width; c.height = a.height;
+        const bytes = Uint8ClampedArray.from(atob(a.rgba), (ch) => ch.charCodeAt(0));
+        c.getContext('2d').putImageData(new ImageData(bytes, a.width, a.height), 0, 0);
+        avatars.set(id, c.toDataURL());
+        render();
+      }).catch(() => {});
+    }
+    return null;
+  }
+
   function avatarImg(id) {
     const img = h('img', { class: 'avatar', alt: '' });
-    const cached = avatars.get(id);
-    const apply = (a) => {
-      if (!a) return;
-      const c = document.createElement('canvas');
-      c.width = a.width; c.height = a.height;
-      const bytes = Uint8ClampedArray.from(atob(a.rgba), (ch) => ch.charCodeAt(0));
-      c.getContext('2d').putImageData(new ImageData(bytes, a.width, a.height), 0, 0);
-      const url = c.toDataURL();
-      avatars.set(id, url);
-      img.src = url;
-      render();
-    };
-    if (typeof cached === 'string') img.src = cached;
-    else if (!avatars.has(id)) { avatars.set(id, null); tx.avatar(id).then(apply).catch(() => {}); }
+    const url = avatarUrl(id);
+    if (url) img.src = url;
     return img;
   }
 
@@ -719,6 +728,7 @@ export function createOverlay(mp, bridge, tx, { solo = null } = {}) {
 
   // ---- HUD (runs every animation frame) --------------------------------------------------------
   const tagEls = new Map();
+  const progressBar = createProgressBar({ mp, bridge, avatarUrl });
   let lastHud = 0;
   let lastInSession = false;
   let lastPaused = false;
@@ -733,12 +743,22 @@ export function createOverlay(mp, bridge, tx, { solo = null } = {}) {
     if (inSession !== lastInSession || paused !== lastPaused) { lastInSession = inSession; lastPaused = paused; render(); }
     const race = mp.race;
     hud.replaceChildren();
+    let showBar = false;
     if (race && mp.lobby && bridge.raceMode && (bridge.session || bridge.pendingLoad)) {
       const now = mp.clock.now();
       const participating = race.participants.includes(mp.self.id);
       if (mp.phase === 'loading' && participating) {
-        const waiting = race.participants.filter((id) => mp.players.get(id)?.status === 'loading').length;
-        hud.append(h('div', { class: 'countdown wait' }, bridge.session ? `Waiting for ${waiting} player${waiting === 1 ? '' : 's'}…` : 'Loading level…'));
+        const waiting = race.participants.map((id) => mp.players.get(id)).filter((p) => p && p.status === 'loading' && p.id !== mp.self.id);
+        const picking = waiting.filter((p) => p.picking);
+        if (bridge.picking) {
+          // The game's character menu is up: a line above it, not over it.
+          const others = picking.length ? `  ·  ${picking.length === 1 ? `${picking[0].name} is` : `${picking.length} others are`} choosing too` : '';
+          hud.append(h('div', { class: 'pickbanner' }, `Choose your character. The race starts when everyone has picked.${others}`));
+        } else if (bridge.session) {
+          hud.append(h('div', { class: 'countdown wait' }, picking.length === waiting.length && picking.length
+            ? `Waiting for ${picking.length === 1 ? picking[0].name : `${picking.length} players`} to choose…`
+            : `Waiting for ${waiting.length} player${waiting.length === 1 ? '' : 's'}…`));
+        } else hud.append(h('div', { class: 'countdown wait' }, 'Loading level…'));
       } else if (race.goAt != null && now < race.goAt) {
         const left = Math.ceil((race.goAt - now) / 1000);
         if (left <= 3) hud.append(h('div', { class: 'countdown' }, String(left)));
@@ -759,12 +779,16 @@ export function createOverlay(mp, bridge, tx, { solo = null } = {}) {
         const chat = mp.prefs.emoteKeys ? '  ·  1-6: quick chat' : '';
         hud.append(h('div', { class: 'hint' }, `${restart}  ·  Esc: pause / skip  ·  F2: lobby${done}${chat}`));
       }
-      hud.append(standings(race));
+      if (!bridge.picking) hud.append(standings(race));
+      showBar = !!bridge.session && progressBar.update(race);
     } else if (solo && solo.active && bridge.session) {
       hud.append(...soloHud(c));
       if (solo.test) hud.append(testPanel(c));
     }
     hud.style.setProperty('--hud', String(mp.prefs.hudScale || 1));
+    barLayer.style.setProperty('--hud', String(mp.prefs.hudScale || 1));
+    if (showBar !== (progressBar.el.parentNode === barLayer)) { if (showBar) barLayer.append(progressBar.el); else progressBar.el.remove(); }
+    toasts.classList.toggle('above-bar', showBar);
   }
 
   function standings(race) {

@@ -2,6 +2,14 @@
 
 export const CHANGELOG = [
   {
+    version: '0.2.4',
+    title: 'Character picks and a progress bar',
+    items: [
+      ['Choose your character', "On levels that let you pick, everyone chooses in the game's own character menu at the start of each race. The countdown waits until everyone has picked (up to a minute)."],
+      ['Progress bar', "A line at the bottom of the screen shows how close everyone is to the finish, with each racer's Steam picture or character."],
+    ],
+  },
+  {
     version: '0.2.3',
     title: 'Steadier connections',
     items: [
