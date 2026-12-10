@@ -14,7 +14,8 @@
     "start": "node scripts/build-renderer.js && electron .",
     "dev": "node scripts/build-renderer.js && electron . --hwmp-dev",
     "icon": "electron scripts/make-icon.js",
-    "dist": "node scripts/build-renderer.js --prod && electron-builder --win --publish never"
+    "dist": "node scripts/build-renderer.js --prod && electron-builder --win --publish never",
+    "test:net": "node scripts/netsim/netsim.mjs && node scripts/netsim/steamnet.test.cjs"
   },
   "dependencies": {
     "electron-updater": "6.8.9"

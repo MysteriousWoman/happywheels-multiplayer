@@ -33,6 +33,9 @@ function reliable(r) {
 const REQUEST_GAP_MS = 500;
 const LIMITS = [[60 * 1000, 15], [10 * 60 * 1000, 40]]; // [window, max requests]
 const BUSY_COOLDOWN_MS = 10 * 60 * 1000;
+// Requests run one at a time, so one that never answers would stall every later one (the lobby's
+// map rules and Start race included): give up on it after this long.
+const REQUEST_TIMEOUT_MS = 25000;
 
 // 'mine' drives the host's own best run on the level (see runs.js).
 export const DIFFICULTIES = ['easy', 'medium', 'hard', 'expert', 'mine'];
@@ -63,14 +66,19 @@ function post(file, body, bytes = false) {
       await pause(wait);
     }
     recent.push(performance.now());
-    const res = await fetch(siteURL() + file, { method: 'POST', body, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
-    if (res.status === 429) {
-      const retry = Number(res.headers.get('Retry-After'));
-      busyUntil = performance.now() + (Number.isFinite(retry) && retry > 0 ? retry * 1000 : BUSY_COOLDOWN_MS);
-      throw new ServerBusy(BUSY_TEXT);
+    try {
+      const res = await fetch(siteURL() + file, { method: 'POST', body, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      if (res.status === 429) {
+        const retry = Number(res.headers.get('Retry-After'));
+        busyUntil = performance.now() + (Number.isFinite(retry) && retry > 0 ? retry * 1000 : BUSY_COOLDOWN_MS);
+        throw new ServerBusy(BUSY_TEXT);
+      }
+      if (!res.ok) throw new Error(`The replay server answered ${res.status}`);
+      return bytes ? new Uint8Array(await res.arrayBuffer()) : await res.text();
+    } catch (e) {
+      if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) throw new Error('The Happy Wheels server did not answer in time');
+      throw e;
     }
-    if (!res.ok) throw new Error(`The replay server answered ${res.status}`);
-    return bytes ? new Uint8Array(await res.arrayBuffer()) : res.text();
   });
   requests = run.catch(() => {});
   return run;

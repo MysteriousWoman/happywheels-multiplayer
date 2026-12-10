@@ -12,7 +12,9 @@ export const MAX_BOTS = 7;
 export const botId = (slot) => String(101 + slot);
 export const botSlot = (id) => (/^1\d\d$/.test(id) ? Number(id) - 101 : -1);
 export const isBotId = (id) => typeof id === 'string' && botSlot(id) >= 0 && botSlot(id) < MAX_BOTS;
-export const MAX_CTRL_BYTES = 16 * 1024;
+// Big enough for the host's lobby snapshot in a full lobby (long non-Latin names, a cup, a vote,
+// map warnings, the session table): a snapshot over the limit would be dropped by every guest.
+export const MAX_CTRL_BYTES = 64 * 1024;
 const VEL_SCALE = 50; // i16 velocities, +-655 units/s at 0.02 resolution
 const BODY_BYTES = 18;
 const STATE_HEADER = 1 + 2 + 2 + 8 + 1;

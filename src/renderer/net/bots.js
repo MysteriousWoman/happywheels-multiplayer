@@ -228,15 +228,16 @@ export class BotDriver {
     this.sendPose(id, now, st.pose, st.run.n);
   }
 
-  /** A player (re)joined mid-race: describe every AI racer to them, damage included. */
-  resendTo(peer) {
+  /** A player (re)joined mid-race, or missed a spawn: describe the AI racers (or just `only`) to them, damage included. */
+  resendTo(peer, only = null) {
     for (const [id, st] of this.active) {
+      if (only && id !== only) continue;
       const spawn = this.spawnMsg(id);
       if (!spawn) continue;
       this.mp.sendTo(peer, { ...spawn, bot: id });
       for (let i = 0; i < st.nextEvent; i++) {
         const ev = st.run.events[i];
-        this.mp.sendTo(peer, { t: 'event', race: this.mp.race.id, serial: BOT_SERIAL, path: ev.path, method: ev.method, args: ev.args, bot: id });
+        this.mp.sendTo(peer, { t: 'event', race: this.mp.race.id, serial: BOT_SERIAL, path: ev.path, method: ev.method, args: ev.args, bot: id, re: true });
       }
     }
   }

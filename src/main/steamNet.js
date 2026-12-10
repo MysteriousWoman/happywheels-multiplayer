@@ -11,6 +11,11 @@ const MAX_PACKET = 1200; // Steam unreliable limit; larger messages go reliable
 const LobbyType = { private: 0, friends: 1, public: 2, invisible: 3 };
 
 const SendType = { Unreliable: 0, UnreliableNoDelay: 1, Reliable: 2, ReliableWithBuffering: 3 };
+// Someone who just joined can reach us before Steam lists them in our copy of the lobby. Their
+// packets (the first hello among them) are held for a moment instead of dropped.
+const HOLD_MS = 5000;
+const HOLD_MAX_PEERS = 8;
+const HOLD_MAX_PACKETS = 64;
 const Cb = { LobbyDataUpdate: 4, LobbyChatUpdate: 5, P2PSessionRequest: 6, P2PSessionConnectFail: 7, GameLobbyJoinRequested: 8, PersonaStateChange: 0 };
 
 class SteamNet {
@@ -24,6 +29,7 @@ class SteamNet {
     this.pollTimer = null;
     this.memberTimer = null;
     this.pendingInvite = null;
+    this.held = new Map(); // steamId -> { at, packets } from senders not (yet) in our lobby
     this.stats = { rx: 0, tx: 0, rxBytes: 0, txBytes: 0 };
   }
 
@@ -135,15 +141,52 @@ class SteamNet {
     const next = new Set(info.members);
     const self = this.self()?.steamId;
     next.delete(self);
+    // A session request from someone Steam hadn't listed yet was ignored: accept it now.
+    for (const id of next) if (!this.members.has(id)) this.acceptSession(id);
     this.members = next;
     // Polled every 2s: only tell the page when something changed (a re-render resets its UI state).
     const sig = JSON.stringify(info);
-    if (sig === this.lastInfoSig) return;
-    if (!this.lastInfoSig || JSON.parse(this.lastInfoSig).members.length !== info.members.length) {
-      log.info(`[hwmp] lobby ${info.id}: ${info.members.length} member(s), owner ${info.owner}`);
+    if (sig !== this.lastInfoSig) {
+      if (!this.lastInfoSig || JSON.parse(this.lastInfoSig).members.length !== info.members.length) {
+        log.info(`[hwmp] lobby ${info.id}: ${info.members.length} member(s), owner ${info.owner}`);
+      }
+      this.lastInfoSig = sig;
+      this.emit('hwmp:lobby:update', info);
     }
-    this.lastInfoSig = sig;
-    this.emit('hwmp:lobby:update', info);
+    this.releaseHeld();
+  }
+
+  acceptSession(id) {
+    try { this.client.networking.acceptP2PSession(BigInt(id)); } catch {}
+  }
+
+  /** Keeps a packet from a sender who isn't in our lobby (yet), bounded in count and time. */
+  hold(id, bytes) {
+    if (!this.lobby) return;
+    let q = this.held.get(id);
+    if (!q) {
+      if (this.held.size >= HOLD_MAX_PEERS) return;
+      q = { at: Date.now(), packets: [] };
+      this.held.set(id, q);
+    }
+    if (q.packets.length < HOLD_MAX_PACKETS) q.packets.push(bytes);
+  }
+
+  /** Delivers held packets from senders who are lobby members now; forgets the rest after a while. */
+  releaseHeld() {
+    if (!this.held.size) return;
+    const now = Date.now();
+    const from = [];
+    const data = [];
+    for (const [id, q] of this.held) {
+      if (this.members.has(id)) {
+        for (const b of q.packets) { from.push(id); data.push(b); this.stats.rx++; this.stats.rxBytes += b.length; }
+        this.held.delete(id);
+      } else if (now - q.at > HOLD_MS) {
+        this.held.delete(id);
+      }
+    }
+    if (from.length) this.emit('hwmp:net:packets', from, data);
   }
 
   pushLobby() { this.refreshMembers(); }
@@ -210,6 +253,7 @@ class SteamNet {
     try { this.lobby.leave(); } catch {}
     this.lobby = null;
     this.members = new Set();
+    this.held.clear();
     this.lastInfoSig = null;
     if (!silent) this.emit('hwmp:lobby:update', null);
   }
@@ -261,20 +305,27 @@ class SteamNet {
     log.warn(`[hwmp] Steam refused to send a ${type === SendType.Reliable ? 'reliable' : 'fast'} packet to ${peer}`);
   }
 
+  /** Reads what Steam has received and hands it to the page in one message per poll. */
   poll() {
     if (!this.client) return;
     const net = this.client.networking;
+    const from = [];
+    const data = [];
     for (let i = 0; i < 256; i++) {
       let size = 0;
-      try { size = net.isP2PPacketAvailable(); } catch { return; }
-      if (!size) return;
+      try { size = net.isP2PPacketAvailable(); } catch { break; }
+      if (!size) break;
       let pkt;
-      try { pkt = net.readP2PPacket(size); } catch { return; }
-      const from = pkt.steamId.steamId64.toString();
-      if (!this.isMember(from)) continue; // drop traffic from outside the lobby
-      this.stats.rx++; this.stats.rxBytes += pkt.data.length;
-      this.emit('hwmp:net:packet', from, new Uint8Array(pkt.data));
+      try { pkt = net.readP2PPacket(size); } catch { break; }
+      const id = pkt.steamId.steamId64.toString();
+      const bytes = new Uint8Array(pkt.data);
+      // Not in our lobby: hold it briefly (they may have just joined), never deliver it otherwise.
+      if (!this.isMember(id)) { this.hold(id, bytes); continue; }
+      this.stats.rx++; this.stats.rxBytes += bytes.length;
+      from.push(id);
+      data.push(bytes);
     }
+    if (from.length) this.emit('hwmp:net:packets', from, data);
   }
 
   avatar(steamId) {

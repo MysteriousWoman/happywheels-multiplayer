@@ -26,6 +26,15 @@ const AUTO_START_MS = 5000;  // auto-start: this long after everyone is ready
 const VOTE_AFTER_MS = 4000;  // vote after the race: this long after the results
 const EMOTE_GAP_MS = 1000;
 const PREF_KEY = 'hwmp.prefs';
+// Connection repair. Control messages are reliable, but when Steam drops a connection and makes a
+// new one, whatever was in flight is gone. The host repeats its lobby snapshot (a "keyframe") so a
+// guest who lost something catches up, and every player re-sends its own news the snapshot shows
+// the host doesn't have.
+const KEYFRAME_MS = 3000;
+const RESEND_GAP_MS = 2000;       // the same repair message at most this often
+const SPAWN_ASK_AFTER_MS = 1000;  // a racer's updates arrive without their spawn: ask after this long
+const SPAWN_ASK_EVERY_MS = 3000;
+const MAX_LOCAL_EVENTS = 256;     // our break/smash events kept to describe our racer again
 
 /** Quick chat, keys 1-6 during races. */
 export const EMOTES = ['GG!', 'Nice!', 'Oops…', 'Wait for me!', 'LOL', 'Go go go!'];
@@ -125,6 +134,12 @@ export class Multiplayer {
     this.finished = false;
     this.rejoining = false;   // next local spawn asks the others to describe their racers again
     this.localSpawn = null;   // our last spawn message this race (re-sent to rejoining players)
+    this.localEvents = [];    // our break/smash messages since that spawn (re-sent with it)
+    this.lastSnapshot = '';   // the host's last lobby snapshot we applied (its repeats are skipped)
+    this.summarySent = '';    // lobby list data last written to Steam (unchanged data isn't rewritten)
+    this.spawnAsk = new Map();  // racer -> { since, askedAt }: their updates arrive but no spawn did
+    this.freshSpawn = new Map(); // racer -> their last spawn built a new puppet (re-sent damage applies)
+    this.resentAt = new Map();  // repair message -> when we last sent it (see RESEND_GAP_MS)
     this.goTimer = null;
     this.readyTimer = null;
     this.graceTimer = null;
@@ -196,6 +211,7 @@ export class Multiplayer {
     this.self = me ? { id: String(me.steamId), name: me.name } : null;
     this.bridge.ghostAlpha = this.prefs.ghostOpacity / 100;
     this.tx.net.onPacket((from, bytes) => this.onPacket(from, bytes));
+    if (this.tx.net.onConnectFail) this.tx.net.onConnectFail((id) => this.onConnectFail(String(id)));
     this.tx.lobby.onUpdate((info) => this.onLobbyUpdate(info));
     this.tx.lobby.onInviteAccepted((id) => this.join(id).catch((e) => this.toast(e.message, 'error')));
     const pending = await this.tx.lobby.pendingInvite().catch(() => null);
@@ -217,11 +233,14 @@ export class Multiplayer {
     b.on('restartBlocked', () => { if (this.race) this.toast(this.race.rules.mode === 'survival' ? 'No restarts in survival' : 'Restarts are off on this map'); });
     setInterval(() => this.pingHost(), 500);
     // Handshake repair: keep greeting lobby members we haven't heard from (a dropped hello would
-    // otherwise leave them missing from the player list).
+    // otherwise leave them missing from the player list). `ask` gets an answer even from a player
+    // who already has us: it was their hello to us that got lost.
     setInterval(() => {
       if (!this.lobby || !this.self) return;
-      for (const m of this.peers()) if (!this.players.has(m) && !this.isBanned(m)) this.sendTo(m, this.helloMsg());
+      for (const m of this.peers()) if (!this.players.has(m) && !this.isBanned(m)) this.sendTo(m, { ...this.helloMsg(), ask: true });
     }, 3000);
+    // Host keyframe (see KEYFRAME_MS).
+    setInterval(() => { if (this.isHost && this.lobby) this.sendLobbySnapshot(); }, KEYFRAME_MS);
     // Host safety net: re-check race completion (covers finish windows inherited from a previous
     // host) and the auto-start countdown.
     setInterval(() => {
@@ -274,6 +293,9 @@ export class Multiplayer {
     this.playedLevels.clear();
     this.everSeen.clear();
     this.players.clear();
+    this.lastSnapshot = '';
+    this.summarySent = '';
+    this.resentAt.clear();
     if (!this.isHost) { const name = this.settings.name; this.settings = this.defaultSettings(); this.settings.name = name; }
     const me = this.newPlayer(this.self.id, this.self.name);
     me.character = this.prefs.character;
@@ -292,6 +314,8 @@ export class Multiplayer {
     this.players.delete(id);
     this.bridge.removePuppet(id);
     this.peerSerial.delete(id);
+    this.spawnAsk.delete(id);
+    this.freshSpawn.delete(id);
   }
 
   helloMsg() {
@@ -299,10 +323,11 @@ export class Multiplayer {
   }
 
   onLobbyUpdate(info) {
-    if (!info) { if (this.lobby) { this.lobby = null; this.resetRace(true); this.phase = 'idle'; this.players.clear(); this.changed(); } return; }
+    if (!info) { if (this.lobby) { this.lobby = null; this.resetRace(true); this.phase = 'idle'; this.players.clear(); this.lastSnapshot = ''; this.changed(); } return; }
     if (!this.lobby || info.id !== this.lobby.id) return;
     if (JSON.stringify(info) === JSON.stringify(this.lobby)) return;
     const prevHost = this.hostId;
+    if (info.owner !== this.lobby.owner) this.summarySent = ''; // a new owner may have written other data
     const prevMembers = new Set(this.lobby.members);
     this.lobby = info;
     const now = new Set(info.members);
@@ -325,6 +350,7 @@ export class Multiplayer {
   /** The host changed (left, or handed the role over). AI racers ran on the old host's PC. */
   onHostChanged(prevHost) {
     this.clock.reset(this.isHost);
+    this.lastSnapshot = '';
     if (prevHost === this.self.id) this.bots.stop();
     for (const p of this.botPlayers()) {
       this.bridge.removePuppet(p.id);
@@ -354,21 +380,40 @@ export class Multiplayer {
     if (!this.isHost) return;
     clearTimeout(this.broadcastTimer);
     this.broadcastTimer = setTimeout(() => {
-      const r = this.race;
-      const snap = {
-        t: 'lobby',
-        phase: this.phase,
-        settings: this.settings,
-        board: this.board,
-        race: r ? {
-          id: r.id, level: r.level, participants: r.participants, goAt: r.goAt, finishes: r.finishes, dnf: [...r.dnf], deadline: r.deadline,
-          collisions: r.collisions, forceCharacter: r.forceCharacter, skipVotes: [...r.skipVotes], rules: r.rules, progress: r.progress, deaths: r.deaths, cupIndex: r.cupIndex,
-        } : null,
-        players: [...this.players.values()].map((p) => ({ id: p.id, ready: p.ready, status: p.status, character: p.character, ...(p.bot ? { bot: p.bot.difficulty, name: p.name, runBy: p.runBy || '', prep: p.prep || '' } : {}) })),
-      };
-      this.sendAll(snap);
-      if (this.isSteamOwner) this.tx.lobby.setData(this.lobbySummary()).catch(() => {});
+      this.sendLobbySnapshot();
+      if (this.isSteamOwner) this.writeLobbySummary();
     }, 60);
+  }
+
+  lobbySnapshot() {
+    const r = this.race;
+    return {
+      t: 'lobby',
+      phase: this.phase,
+      settings: this.settings,
+      board: this.board,
+      race: r ? {
+        id: r.id, level: r.level, participants: r.participants, goAt: r.goAt, finishes: r.finishes, dnf: [...r.dnf], deadline: r.deadline,
+        collisions: r.collisions, forceCharacter: r.forceCharacter, skipVotes: [...r.skipVotes], rules: r.rules, progress: r.progress, deaths: r.deaths, cupIndex: r.cupIndex,
+      } : null,
+      players: [...this.players.values()].map((p) => ({ id: p.id, ready: p.ready, status: p.status, character: p.character, ...(p.bot ? { bot: p.bot.difficulty, name: p.name, runBy: p.runBy || '', prep: p.prep || '' } : {}) })),
+    };
+  }
+
+  /** Host: the lobby snapshot to `targets` (everyone by default). */
+  sendLobbySnapshot(targets = this.peers()) {
+    if (!this.isHost || !targets.length) return;
+    this.send(targets, encodeCtrl(this.lobbySnapshot()), true);
+  }
+
+  /** Steam lobby owner: the lobby list entry, written only when it changed. */
+  writeLobbySummary() {
+    const summary = this.lobbySummary();
+    const sig = `${this.lobby && this.lobby.id}|${JSON.stringify(summary)}`;
+    if (sig === this.summarySent) return;
+    this.summarySent = sig;
+    const retry = () => { if (this.summarySent === sig) this.summarySent = ''; };
+    this.tx.lobby.setData(summary).then((ok) => { if (ok === false) retry(); }, retry);
   }
 
   adoptHostRole() {
@@ -858,6 +903,9 @@ export class Multiplayer {
     this.finished = false;
     this.rejoining = false;
     this.localSpawn = null;
+    this.localEvents = [];
+    this.spawnAsk.clear();
+    this.freshSpawn.clear();
     if (this.bridge.spectating) this.bridge.spectate(null);
     this.bridge.raceMode = !!(this.solo && this.solo.active);
     this.bridge.setFrozen(false);
@@ -954,6 +1002,7 @@ export class Multiplayer {
     if (this.race.goAt != null && this.clock.now() >= this.race.goAt) this.bridge.setFrozen(false);
     const msg = { t: 'spawn', race: this.race.id, serial: serial & 0xffff, character: info.characterIndex, hideVehicle: info.hideVehicle, layout: info.layout };
     this.localSpawn = msg;
+    this.localEvents = []; // a new session: an intact racer
     this.sendAll(this.rejoining ? { ...msg, rejoin: true } : msg);
     this.rejoining = false;
     this.onCtrl(this.self.id, msg);
@@ -978,7 +1027,94 @@ export class Multiplayer {
 
   onLocalEvent(path, method, args) {
     if (!this.race || !this.bridge.raceMode) return;
-    this.sendAll({ t: 'event', race: this.race.id, serial: this.localSerial & 0xffff, path, method, args: args.map((a) => (a === undefined ? null : a)) });
+    const msg = { t: 'event', race: this.race.id, serial: this.localSerial & 0xffff, path, method, args: args.map((a) => (a === undefined ? null : a)) };
+    if (this.localEvents.length < MAX_LOCAL_EVENTS) this.localEvents.push(msg);
+    this.sendAll(msg);
+  }
+
+  /**
+   * Describe our racer to one player again: the spawn, then the damage it has taken since (marked
+   * `re`: a player who already had our racer ignores those, so nothing is applied twice).
+   */
+  resendSpawnTo(peer) {
+    const sp = this.localSpawn;
+    if (!sp || !this.race || sp.race !== this.race.id || !this.bridge.session || !this.bridge.raceMode) return;
+    this.sendTo(peer, sp);
+    for (const ev of this.localEvents) this.sendTo(peer, { ...ev, re: true });
+  }
+
+  /**
+   * A racer's updates arrive but their spawn never did (lost while a connection was down, or a
+   * restart's spawn still on its way). After a moment, ask them (the host, for an AI racer) to send
+   * it again: without it they would stay invisible for the rest of the race.
+   */
+  missingSpawn(id) {
+    if (!this.bridge.raceMode || !this.bridge.session || !this.players.has(id)) return; // nowhere to show them
+    const now = performance.now();
+    const a = this.spawnAsk.get(id);
+    if (!a) { this.spawnAsk.set(id, { since: now, askedAt: -Infinity }); return; }
+    if (now - a.since < SPAWN_ASK_AFTER_MS || now - a.askedAt < SPAWN_ASK_EVERY_MS) return;
+    a.askedAt = now;
+    log.info(`no spawn yet for the updates from ${this.players.get(id).name} (${id}); asking for it`);
+    if (isBotId(id)) this.sendHost({ t: 'spawnReq', race: this.race.id, target: id });
+    else this.sendTo(id, { t: 'spawnReq', race: this.race.id });
+  }
+
+  /** True (and noted) if repair message `key` wasn't sent in the last RESEND_GAP_MS. */
+  resendDue(key) {
+    const now = performance.now();
+    if (now - (this.resentAt.get(key) ?? -Infinity) < RESEND_GAP_MS) return false;
+    this.resentAt.set(key, now);
+    return true;
+  }
+
+  /** Steam lost its connection to a player (it reconnects on the next packet): resend what may be lost. */
+  onConnectFail(id) {
+    if (!this.lobby || !this.self || !this.lobby.members.includes(id) || !this.resendDue(`fail:${id}`)) return;
+    log.warn(`connection to ${this.players.get(id)?.name || id} dropped; reconnecting`);
+    this.sendTo(id, { ...this.helloMsg(), ask: true });
+    if (this.isHost) this.sendLobbySnapshot([id]);
+    // A lost spawn is repaired by the player missing it (see missingSpawn).
+  }
+
+  /**
+   * Guest: our own news that the host's snapshot `m` doesn't show yet (a message lost while a
+   * connection was down) is sent again. These messages are idempotent, so a repeat that crosses
+   * a snapshot already on its way is harmless.
+   */
+  reconcileWithHost(m) {
+    const me = this.players.get(this.self.id);
+    if (!me || !Array.isArray(m.players)) return;
+    const mine = m.players.find((sp) => sp && sp.id === this.self.id);
+    if (!mine) {
+      // The host has never heard our hello.
+      if (this.resendDue('hello')) this.sendTo(this.hostId, { ...this.helloMsg(), ask: true });
+      return;
+    }
+    if (!this.racing() && V.bool(mine.ready) && mine.ready !== me.ready && this.resendDue('ready')) {
+      this.sendHost({ t: 'setReady', ready: me.ready, character: this.prefs.character });
+    }
+    const v = this.settings.vote;
+    if (this.myVote && v && v.id === this.myVote.id && v.votes[this.self.id] !== this.myVote.i && this.resendDue('vote')) {
+      this.sendHost({ t: 'voteLevel', vote: v.id, i: this.myVote.i });
+    }
+    const r = this.race;
+    const hr = m.race;
+    if (!r || !hr || hr.id !== r.id || !r.participants.includes(this.self.id)) return;
+    const id = this.self.id;
+    const has = (o) => !!(o && typeof o === 'object' && o[id] != null);
+    if (r.finishes[id] != null && !has(hr.finishes) && this.resendDue('finish')) this.sendHost({ t: 'finish', race: r.id, ms: r.finishes[id] });
+    if (r.deaths[id] != null && !has(hr.deaths) && this.resendDue('died')) this.sendHost({ t: 'died', race: r.id, ms: r.deaths[id] });
+    const driving = this.bridge.raceMode && !(this.solo && this.solo.active);
+    if (driving && this.localSpawn && this.localSpawn.race === r.id && mine.status === 'loading' && this.resendDue('spawn')) {
+      this.resendSpawnTo(this.hostId);
+    }
+    // We left the race (or couldn't load it) but the host still counts us as driving.
+    const out = r.finishes[id] != null || r.deaths[id] != null;
+    const hostDnf = Array.isArray(hr.dnf) && hr.dnf.includes(id);
+    if (!driving && !out && !hostDnf && this.racing() && ['racing', 'ready', 'loading'].includes(mine.status) && this.resendDue('dnf')) {
+      this.sendHost({ t: 'dnf', race: r.id });
+    }
   }
 
   onLocalFinish() {
@@ -1074,7 +1210,8 @@ export class Multiplayer {
       case T.STATE: {
         const st = decodeState(bytes);
         if (!st || !this.race || st.race !== this.race.id) return;
-        if (this.peerSerial.get(from) !== st.serial) return;
+        if (this.peerSerial.get(from) !== st.serial) { this.missingSpawn(from); return; }
+        if (this.spawnAsk.size) this.spawnAsk.delete(from);
         this.bridge.puppetState(from, st.time, st.data);
         return;
       }
@@ -1083,7 +1220,9 @@ export class Multiplayer {
         const b = decodeBotState(bytes);
         if (!b || !this.race || b.state.race !== this.race.id) return;
         const id = botId(b.slot);
-        if (!this.players.get(id)?.bot || this.peerSerial.get(id) !== b.state.serial) return;
+        if (!this.players.get(id)?.bot) return;
+        if (this.peerSerial.get(id) !== b.state.serial) { this.missingSpawn(id); return; }
+        if (this.spawnAsk.size) this.spawnAsk.delete(id);
         this.bridge.puppetState(id, b.state.time, b.state.data);
         return;
       }
@@ -1143,18 +1282,25 @@ export class Multiplayer {
         const isNew = !player;
         if (isNew && this.race && this.racing()) p.status = 'spectating';
         this.players.set(from, p);
-        if (isNew) log.info(`hello from ${p.name} (${from}), mod ${p.modVersion || '?'}, game ${p.gameVersion || '?'}`);
         if (isNew) {
+          log.info(`hello from ${p.name} (${from}), mod ${p.modVersion || '?'}, game ${p.gameVersion || '?'}`);
           this.toast(`${p.name} joined`);
-          this.sendTo(from, this.helloMsg());
         }
+        // Answer a newcomer, and anyone who says our hello never reached them.
+        if (isNew || m.ask === true) this.sendTo(from, this.helloMsg());
         if (this.isHost) this.broadcastLobby();
         this.changed();
         return;
       }
       case 'lobby': {
         if (!fromHost || self) return;
-        this.applyLobbySnapshot(m);
+        // The host repeats its snapshot every few seconds: only apply one that brings something new.
+        const sig = JSON.stringify(m);
+        if (sig !== this.lastSnapshot) {
+          this.lastSnapshot = sig;
+          this.applyLobbySnapshot(m);
+        }
+        this.reconcileWithHost(m);
         return;
       }
       case 'setReady': {
@@ -1197,9 +1343,13 @@ export class Multiplayer {
         if (!race || m.race !== race.id || !player) return;
         if (!V.int(m.character, 1, 11) || !V.layout(m.layout) || !V.int(m.serial, 0, 65535)) return;
         if (!self) {
+          // A repeat of a spawn we have (sent again to repair a connection) keeps the racer as it is.
+          const known = this.peerSerial.get(from) === m.serial && this.bridge.puppetSpecs.has(from);
           this.peerSerial.set(from, m.serial);
-          this.bridge.setPuppet(from, { characterIndex: m.character, hideVehicle: !!m.hideVehicle, layout: m.layout });
-          if (m.rejoin && this.localSpawn && this.localSpawn.race === race.id && this.bridge.session) this.sendTo(from, this.localSpawn);
+          if (this.spawnAsk.size) this.spawnAsk.delete(from);
+          this.freshSpawn.set(from, !known);
+          if (!known) this.bridge.setPuppet(from, { characterIndex: m.character, hideVehicle: !!m.hideVehicle, layout: m.layout });
+          if (m.rejoin) this.resendSpawnTo(from);
           if (m.rejoin && this.isHost && !this.players.get(from)?.bot) this.bots.resendTo(from);
         }
         if (player.status === 'loading' || player.status === 'spectating') player.status = this.phase === 'racing' ? 'racing' : 'ready';
@@ -1207,8 +1357,18 @@ export class Multiplayer {
         this.changed();
         return;
       }
+      case 'spawnReq': {
+        // A player gets our updates but never got our spawn (see missingSpawn); for an AI racer, the host answers.
+        if (self || !race || m.race !== race.id || !player || player.bot) return;
+        if (m.target !== undefined && !(this.isHost && isBotId(m.target))) return;
+        if (!this.resendDue(`spawnReq:${from}:${m.target || ''}`)) return;
+        if (m.target === undefined) this.resendSpawnTo(from);
+        else this.bots.resendTo(from, m.target);
+        return;
+      }
       case 'event': {
         if (self || !race || m.race !== race.id || this.peerSerial.get(from) !== m.serial) return;
+        if (m.re === true && !this.freshSpawn.get(from)) return; // re-sent damage we already have
         if (!V.str(m.path, 64) || !/^[A-Za-z0-9_.]*$/.test(m.path) || !V.str(m.method, 40) || !V.args(m.args)) return;
         this.bridge.puppetEvent(from, m.path, m.method, m.args.map((a) => (a === null ? undefined : a)));
         return;
@@ -1257,20 +1417,7 @@ export class Multiplayer {
       }
       case 'results': {
         if ((!fromHost && !self) || !race || m.race !== race.id) return;
-        this.mergeRaceNumbers(race, m);
-        if (Array.isArray(m.dnf)) for (const id of m.dnf) if (V.id(id)) race.dnf.add(id);
-        this.phase = 'results';
-        if (!(this.bridge.session && this.bridge.raceMode)) {
-          const top = rankRace(race)[0];
-          const wp = top && top.place === 1 && this.players.get(top.id);
-          this.toast(wp ? `Race over: ${wp.name} won` : 'Race over: nobody finished');
-        }
-        for (const p of this.players.values()) {
-          if (race.finishes[p.id] != null) { p.status = 'finished'; p.finishMs = race.finishes[p.id]; } else if (race.deaths[p.id] != null) p.status = 'dead';
-          else if (race.participants.includes(p.id)) p.status = 'dnf';
-        }
-        this.onResults(race);
-        this.changed();
+        this.applyResults(race, m);
         return;
       }
       case 'joinRace': {
@@ -1315,11 +1462,7 @@ export class Multiplayer {
       }
       case 'backToLobby': {
         if (!fromHost && !self) return;
-        const inRaceLevel = this.bridge.raceMode && this.bridge.session && !(this.solo && this.solo.active);
-        this.resetRace(true);
-        this.phase = 'lobby';
-        for (const p of this.players.values()) { p.status = 'lobby'; p.finishMs = null; }
-        if (inRaceLevel) this.bridge.returnToMenu();
+        this.leaveRaceForLobby();
         this.changed();
         this.notify({ openPanel: true });
         return;
@@ -1328,7 +1471,41 @@ export class Multiplayer {
     }
   }
 
+  /** The race is over: final numbers from the host's 'results' (or its snapshot, if that was lost). */
+  applyResults(race, m) {
+    this.mergeRaceNumbers(race, m);
+    if (Array.isArray(m.dnf)) for (const id of m.dnf) if (V.id(id)) race.dnf.add(id);
+    this.phase = 'results';
+    if (!(this.bridge.session && this.bridge.raceMode)) {
+      const top = rankRace(race)[0];
+      const wp = top && top.place === 1 && this.players.get(top.id);
+      this.toast(wp ? `Race over: ${wp.name} won` : 'Race over: nobody finished');
+    }
+    for (const p of this.players.values()) {
+      if (race.finishes[p.id] != null) { p.status = 'finished'; p.finishMs = race.finishes[p.id]; } else if (race.deaths[p.id] != null) p.status = 'dead';
+      else if (race.participants.includes(p.id)) p.status = 'dnf';
+    }
+    this.onResults(race);
+    this.changed();
+  }
+
+  /** Drop the current race and go back to the lobby (out of the race's level, if we're in it). */
+  leaveRaceForLobby() {
+    const inRaceLevel = this.bridge.raceMode && this.bridge.session && !(this.solo && this.solo.active);
+    this.resetRace(true);
+    this.phase = 'lobby';
+    for (const p of this.players.values()) { p.status = 'lobby'; p.finishMs = null; }
+    if (inRaceLevel) this.bridge.returnToMenu();
+  }
+
   applyLobbySnapshot(m) {
+    const phases = ['lobby', 'loading', 'countdown', 'racing', 'results'];
+    // We still hold a race the host has moved on from: its 'backToLobby' or the next race's 'load'
+    // was lost while a connection was down. Let it go; the rest of the snapshot catches us up.
+    if (this.race && phases.includes(m.phase) && !(m.race && m.race.id === this.race.id)) {
+      log.info(`race ${this.race.id} is over for the host (missed message); catching up`);
+      this.leaveRaceForLobby();
+    }
     if (m.settings && typeof m.settings === 'object') {
       const s = m.settings;
       this.settings = {
@@ -1377,7 +1554,6 @@ export class Multiplayer {
         if (V.str(sp.status, 16)) p.status = sp.status;
       }
     }
-    const phases = ['lobby', 'loading', 'countdown', 'racing', 'results'];
     // Late joiner or host migration: adopt race bookkeeping so a future host can finish the race.
     if (m.race && this.race && m.race.id === this.race.id) {
       this.mergeRaceNumbers(this.race, m.race);
@@ -1390,11 +1566,18 @@ export class Multiplayer {
       }
       if (V.num(m.race.deadline)) this.race.deadline = m.race.deadline;
       if (Array.isArray(m.race.skipVotes)) this.race.skipVotes = new Set(m.race.skipVotes.filter(V.id).slice(0, 32));
+      // A lost 'start' would leave us frozen at the start line; a lost 'results', racing forever.
+      if (this.race.goAt == null && V.num(m.race.goAt)) this.onStart({ race: this.race.id, goAt: m.race.goAt });
+      if (m.phase === 'results' && this.phase !== 'results') this.applyResults(this.race, m.race);
     } else if (!this.race && m.race && ['loading', 'countdown', 'racing'].includes(m.phase) && this.raceFromSnapshot(m.race)) {
       this.race = this.raceFromSnapshot(m.race);
       this.phase = m.phase;
       if (this.race.goAt != null) this.onStart({ race: this.race.id, goAt: this.race.goAt });
-      this.toast('A race is in progress. Press Join race to jump in.');
+      // We're in this race but its 'load' never reached us: load it now, as it would have.
+      const mine = this.race.participants.includes(this.self.id) && m.phase !== 'racing'
+        && !this.race.dnf.has(this.self.id) && !(this.solo && this.solo.active) && this.canJoinRace();
+      if (mine) this.joinRace();
+      else this.toast('A race is in progress. Press Join race to jump in.');
     } else if (!this.race && phases.includes(m.phase) && m.phase !== 'lobby') {
       this.phase = m.phase === 'results' ? 'lobby' : 'spectating';
     }
@@ -1402,7 +1585,7 @@ export class Multiplayer {
     this.checkCupWin();
     // The Steam lobby owner keeps the lobby list entry and the lock in step with the host.
     if (this.isSteamOwner && !this.isHost) {
-      this.tx.lobby.setData(this.lobbySummary()).catch(() => {});
+      this.writeLobbySummary();
       this.tx.lobby.setJoinable(!this.settings.locked).catch(() => {});
     }
     this.changed();

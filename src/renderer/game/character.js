@@ -48,12 +48,25 @@ export function characterTree(root) {
   return out;
 }
 
+// Paths are resolved for every body on every physics step (sampling and puppets): split each once.
+const pathParts = new Map();
+function partsOf(path) {
+  let parts = pathParts.get(path);
+  if (!parts) {
+    if (pathParts.size > 4096) pathParts.clear(); // layouts come from the network: stay bounded
+    parts = path.split('.');
+    pathParts.set(path, parts);
+  }
+  return parts;
+}
+
 export function resolvePath(root, path) {
   if (!path) return root;
+  const parts = partsOf(path);
   let o = root;
-  for (const part of path.split('.')) {
+  for (let i = 0; i < parts.length; i++) {
     if (o == null) return null;
-    o = o[key(part)];
+    o = o[key(parts[i])];
   }
   return o ?? null;
 }

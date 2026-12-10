@@ -39,7 +39,18 @@ contextBridge.exposeInMainWorld('hwmp', {
   },
   net: {
     send: (targets, data, reliable) => ipcRenderer.send('hwmp:net:send', targets, data, !!reliable),
-    onPacket: (cb) => listen('hwmp:net:packet', cb),
+    onPacket: (cb) => {
+      if (typeof cb !== 'function') return;
+      listen('hwmp:net:packet', cb);
+      // Steam's transport delivers everything it read in one poll as one message.
+      ipcRenderer.on('hwmp:net:packets', (_e, from, data) => {
+        if (!Array.isArray(from) || !Array.isArray(data)) return;
+        for (let i = 0; i < from.length && i < data.length; i++) {
+          try { cb(from[i], data[i]); } catch (err) { console.error(err); }
+        }
+      });
+    },
+    onConnectFail: (cb) => listen('hwmp:net:connectFail', cb),
     stats: () => ipcRenderer.invoke('hwmp:net:stats'),
   },
   update: {

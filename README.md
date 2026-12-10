@@ -183,6 +183,7 @@ Key techniques:
 - **Remote racers are puppets.** The game's own `setupCharacter` builds a real character for each remote player. Its bodies are then moved to the interpolated network state every frame (100 ms playout buffer), and the game's own `paint()` draws them. Break and smash calls such as `neckBreak(impulse)` are captured on the local character and replayed on its puppet, so gore matches.
 - **Collisions** come from a Box2D contact filter. Puppets never touch each other, sensors or loose level objects, and they only hit the local player when collisions are on and the two have separated after spawning.
 - **Race timing** uses a host-synced clock (ping round trips, keeping the lowest-latency samples). Times are measured from the shared GO instant, and the timebase survives host migration.
+- **Connection repair.** Steam can drop a P2P connection and make a new one, losing what was in flight. The host repeats its lobby snapshot every 3 s (guests skip repeats), so a guest who missed a start, results, back-to-lobby or the next race's load catches up. Each guest re-sends its own news that the snapshot shows the host lacks (finish, DNF, ready, vote). A player who gets a racer's updates without their spawn asks for it again. Packets from someone Steam hasn't listed in the lobby yet are held instead of dropped.
 
 ### Develop
 
@@ -193,6 +194,7 @@ npm install
 ./scripts/dev.sh            # run with the dev bridge on 127.0.0.1:47800
 ./scripts/dev-duo.sh        # two instances ("Alice" and "Bob") that race each other locally, no second Steam account needed
 node scripts/dev-eval.js -e 'return window.__hwmp.mp.phase'   # evaluate JS in the running page (add --port 47801 for Bob)
+npm run test:net            # network simulation (any OS, no game or Steam): races, and repairs after lost messages
 ```
 
 Dev-only switches (ignored by installed builds): `HWMP_LOCAL_NET=1`, `HWMP_MULTI=1`, `HWMP_PROFILE=n`, `HWMP_NO_STEAM=1`, `HWMP_NAME=…`, `HWMP_DEV_PORT=…`, `HWMP_GAME_DIR=…`, `HWMP_OFFSCREEN=1` (test windows park off-screen and never take focus), `HWMP_FAKE=nogame,nosteam` (preview the launcher's problem screens).

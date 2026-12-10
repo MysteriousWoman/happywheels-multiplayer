@@ -293,9 +293,15 @@ export const bridge = {
 async function queryLevels(form) {
   const base = (Game.Settings && Game.Settings.siteURL) || 'https://totaljerkface.com/';
   // A string body: the game's request forwarding can't stream form objects.
-  const res = await fetch(`${base}get_level.hw`, { method: 'POST', body: form.toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
-  if (!res.ok) throw new Error(`The level server answered ${res.status}`);
-  const text = await res.text();
+  let text;
+  try {
+    const res = await fetch(`${base}get_level.hw`, { method: 'POST', body: form.toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, signal: AbortSignal.timeout(20000) });
+    if (!res.ok) throw new Error(`The level server answered ${res.status}`);
+    text = await res.text();
+  } catch (e) {
+    if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) throw new Error('The level server did not answer in time');
+    throw e;
+  }
   if (text.slice(0, 8).includes('failure')) {
     if (text.includes('not_found') || text.includes('no_level')) return { levels: [], pages: 1 };
     throw new Error('The level server could not run that search');
