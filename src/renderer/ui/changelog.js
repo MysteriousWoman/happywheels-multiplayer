@@ -2,6 +2,17 @@
 
 export const CHANGELOG = [
   {
+    version: '0.2.3',
+    title: 'Steadier connections',
+    items: [
+      ['Connection hiccups', 'If messages between players get lost, the lobby catches everyone up within a few seconds instead of leaving someone stuck.'],
+      ['No more stuck races', 'Nobody stays frozen at the start line, stuck in a finished race, or left behind when the host starts the next one.'],
+      ['No invisible racers', "If a racer's start never reached you, your game asks for it again so you can see them."],
+      ['Finishes always count', 'Finish times and leaving a race reach the host even after a connection hiccup.'],
+      ['Server timeouts', "If the Happy Wheels server stops answering, Start race and AI racers give up after a short wait instead of freezing."],
+    ],
+  },
+  {
     version: '0.2.2',
     title: 'Fixes',
     items: [
